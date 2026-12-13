@@ -37,6 +37,7 @@ import re
 import sys
 import time
 from collections import deque
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -322,51 +323,73 @@ class LoopDetector:
         }
 
 
-def read_from_file(filepath: str) -> list[tuple[str, float]]:
-    """Read blocks from a log file.
+def iter_log(lines: Iterable[str]) -> Iterator[tuple[str, float]]:
+    """Stream delimiter-based logs. Retain only the current block."""
+    current: list[str] = []
+    timestamp = time.time()
+    for line in lines:
+        line = line.rstrip("\r\n")
+        match = re.fullmatch(r"--- BLOCK \d+ at (.+) ---", line)
+        if not match:
+            current.append(line)
+            continue
+        if current:
+            yield "\n".join(current), timestamp
+            current.clear()
+        try:
+            # Python 3.10 requires a numeric timezone instead of Z.
+            iso = match[1]
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            timestamp = datetime.fromisoformat(iso).timestamp()
+        except (ValueError, OverflowError, OSError):
+            # Preserve the legacy fallback to the previous timestamp.
+            pass
+    if current:
+        yield "\n".join(current), timestamp
 
-    Each block is separated by a delimiter line like:
-    --- BLOCK N at TIMESTAMP ---
 
-    Returns list of (text, timestamp) tuples.
-    """
+class InvalidEvent(ValueError):
+    def __init__(self, line: int):
+        self.line = line
+        super().__init__(f"Invalid JSONL event at line {line}")
+
+
+def iter_jsonl(lines: Iterable[str]) -> Iterator[tuple[str, float]]:
+    """One event per line using the same normalization as inspect_events."""
+    if __package__:
+        from .events import normalize_event
+    else:  # Direct source file invocation
+        from events import normalize_event
+
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            event = normalize_event(json.loads(line))
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            # Never echo untrusted event bodies or provider error details.
+            raise InvalidEvent(number) from None
+        yield event.text, time.time() if event.timestamp is None else event.timestamp
+
+
+def iter_file(filepath: str, *, jsonl: bool = False) -> Iterator[tuple[str, float]]:
     path = Path(filepath)
-    if not path.exists():
-        print(f"Error: File not found: {filepath}", file=sys.stderr)
-        sys.exit(2)
     if not path.is_file():
-        print(f"Error: Not a regular file: {filepath}", file=sys.stderr)
+        reason = "Not a regular file" if path.exists() else "File not found"
+        print(f"Error: {reason}: {filepath}", file=sys.stderr)
         sys.exit(2)
-
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
+        with path.open(encoding="utf-8", errors="strict" if jsonl else "replace") as stream:
+            yield from (iter_jsonl(stream) if jsonl else iter_log(stream))
     except OSError as exc:
         print(f"Error: Cannot read {filepath}: {exc}", file=sys.stderr)
         sys.exit(2)
-    blocks = []
-    current_block: list[str] = []
-    current_time = time.time()
 
-    for line in content.splitlines():
-        # Match block delimiter
-        match = re.match(r"^--- BLOCK (\d+) at (.+) ---$", line)
-        if match:
-            if current_block:
-                blocks.append(("\n".join(current_block), current_time))
-                current_block = []
-            try:
-                ts = datetime.fromisoformat(match.group(2))
-                current_time = ts.timestamp()
-            except ValueError:
-                pass
-        else:
-            current_block.append(line)
 
-    # Don't forget the last block
-    if current_block:
-        blocks.append(("\n".join(current_block), current_time))
-
-    return blocks
+def read_from_file(filepath: str) -> list[tuple[str, float]]:
+    """Compatibility helper for callers that explicitly need all blocks."""
+    return list(iter_file(filepath))
 
 
 def iter_from_stdin():
@@ -406,6 +429,10 @@ Examples:
         "--log",
         type=str,
         help="Path to log file (reads from stdin if not provided)",
+    )
+    parser.add_argument(
+        "--jsonl", action="store_true",
+        help="Read one JSON event per line from stdin or --log (independent of --json output)",
     )
     parser.add_argument(
         "--threshold",
@@ -466,19 +493,26 @@ Examples:
     # Read input
     start_time = time.time()
     total_blocks = 0
-    if args.log:
-        blocks = read_from_file(args.log)
-        for text, ts in blocks:
-            total_blocks += 1
-            detector.process_block(text, ts)
-            if detector.loop_detected:
-                break
+    if args.log is not None:
+        blocks = iter_file(args.log, jsonl=args.jsonl)
     else:
-        for text, ts in iter_from_stdin():
+        blocks = iter_jsonl(sys.stdin) if args.jsonl else iter_from_stdin()
+    try:
+        for text, ts in blocks:
+            if not text.strip():
+                continue
             total_blocks += 1
             detector.process_block(text, ts)
             if detector.loop_detected:
                 break
+    except (InvalidEvent, UnicodeDecodeError) as exc:
+        error = {"error": "invalid_event"}
+        if isinstance(exc, InvalidEvent):
+            error["line"] = exc.line
+        print(str(exc) if isinstance(exc, InvalidEvent) else "Invalid UTF-8 input", file=sys.stderr)
+        if args.json:
+            print(json.dumps(error))
+        sys.exit(2)
 
     if total_blocks == 0:
         print("Warning: No input blocks found", file=sys.stderr)

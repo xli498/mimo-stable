@@ -134,6 +134,18 @@ python3 scripts/detect_loop.py --json --log logs/sample_degenerate_loop.log
 在 AGENTS.md 或对应运行器规则中加入检测和处置约束。详见
 [SKILL.md](SKILL.md)。该层是提示和流程规则，不替代运行时检测。
 
+## 流式读取 JSONL
+
+源码版支持逐行输入结构化事件，命令行读取普通分块日志时也不再把整个文件装进内存。保留当前块与近期检测窗口，首次命中后立即退出，不验证剩余内容。
+
+```bash
+python3 scripts/detect_loop.py --jsonl --json --log examples/replay.jsonl
+# 标准输入也可以直接接入事件流
+python3 scripts/detect_loop.py --jsonl --json < examples/replay.jsonl
+```
+
+`--jsonl` 控制输入，`--json` 控制输出。每个非空行使用一个 JSON 字符串，或与 `normalize_event` 一致的 text、assistant、tool_call 事件。历史回放请为所有事件提供同一时间基准的数字 timestamp（秒），缺省用读取时间。工具参数经过指纹化，不执行工具。示例在第 4 行达到 180 秒，返回 1。无循环返回 0，输入错误返回 2，事件格式错误仅报告行号。
+
 ## 检测策略
 
 默认文本重复采用**持续时间门控**：需要达到 `--threshold` 次相似输出，且

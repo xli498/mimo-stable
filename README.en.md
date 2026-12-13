@@ -53,6 +53,12 @@ summary looks like this:
 | `1` | Loop detected |
 | `2` | Invalid input or arguments |
 
+## Stream JSONL events
+
+In a source checkout, run `python3 scripts/detect_loop.py --jsonl --json --log examples/replay.jsonl` or pipe the file into the same command without `--log`. The fourth event reaches 180 seconds and exits with status 1. Status 0 means no loop, 2 means an input error.
+
+Use `--jsonl` for input and `--json` for output. Each nonblank line is a JSON string or a text, assistant or tool_call event accepted by `normalize_event`. For replay, supply a numeric timestamp in seconds on every event using a consistent time base. Missing timestamps use arrival time. Tool arguments are fingerprinted. Invalid events report a line number without echoing the payload. Both log formats stream until the first detection, leaving the rest unchecked.
+
 ## What it detects
 
 The detector is designed for observable signals such as:

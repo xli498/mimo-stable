@@ -7,6 +7,7 @@ or via pytest when it is installed.
 from __future__ import annotations
 import json
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -105,6 +106,42 @@ def test_runtime_facade_contract():
             pass
         else:
             raise AssertionError(f"detector accepted invalid configuration: {kwargs!r}")
+
+
+def test_stream_inputs():
+    from mimo_stable.detect_loop import iter_log
+
+    def source():
+        yield "--- BLOCK 1 at 1970-01-01T00:00:00Z ---\n"
+        yield "first\n"
+        yield "--- BLOCK 2 at 1970-01-01T00:01:00Z ---\n"
+        raise AssertionError("read beyond the next delimiter")
+
+    assert next(iter_log(source())) == ("first", 0)
+    cli = [sys.executable, str(ROOT / "scripts/detect_loop.py"), "--jsonl", "--json"]
+    events = [{"type": "text", "text": "repeating", "timestamp": t} for t in (0, 90, 180)]
+    payload = "\n".join(map(json.dumps, events)) + "\ninvalid tail"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "log.jsonl"
+        path.write_text(payload, encoding="utf-8")
+        result = subprocess.run(cli + ["--log", str(path)], capture_output=True, text=True)
+        assert result.returncode == 1, result.stderr
+        assert json.loads(result.stdout)["details"]["duration_seconds"] == 180
+
+    call = {"type": "tool_call", "name": "send", "arguments": {"token": "private-value"}}
+    for payload, status in [
+        ((json.dumps(call) + "\n") * 2, 1),
+        ('\n{"type":"private-value"}', 2),
+        ("\nprivate-value", 2),
+    ]:
+        result = subprocess.run(cli, input=payload, capture_output=True, text=True)
+        assert result.returncode == status
+        assert "private-value" not in result.stdout + result.stderr
+        data = json.loads(result.stdout)
+        if status == 2:
+            assert data == {"error": "invalid_event", "line": 2}
+        else:
+            assert data["details"]["type"] == "repeated_side_effect_tool_call"
 
 
 def test_long_repeat_run():
@@ -212,5 +249,6 @@ def test_detector_behavior_contract():
 if __name__ == "__main__":
     test_event_normalization_contract()
     test_runtime_facade_contract()
+    test_stream_inputs()
     test_long_repeat_run()
     test_detector_behavior_contract()
