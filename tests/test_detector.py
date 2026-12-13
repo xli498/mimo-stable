@@ -107,6 +107,30 @@ def test_runtime_facade_contract():
             raise AssertionError(f"detector accepted invalid configuration: {kwargs!r}")
 
 
+def test_long_repeat_run():
+    detector = LoopDetector(json_output=True)
+    detector.process_block("  ", 0)
+    for t in range(0, 180, 5):
+        detector.process_block("same", t)
+        assert not detector.loop_detected
+    detector.process_block("same", 180)
+    result = detector.summary()
+    assert result["loop_detected"]
+    assert result["details"]["duration_seconds"] == 180
+    assert result["details"]["repeats"] == result["blocks_processed"] == 37
+    assert len(detector.blocks) == 20
+
+    detector.reset()
+    assert detector.summary()["blocks_processed"] == 0
+    for t, text in [(200, "same"), (300, "same"), (370, "progress"),
+                    (380, "same"), (390, "same"), (400, "same")]:
+        detector.process_block(text, t)
+    assert not detector.loop_detected
+    detector.process_block("same", 560)
+    assert detector.loop_detected
+    assert detector.loop_details["repeats"] == 4
+
+
 def test_detector_behavior_contract():
     DETECTOR=ROOT/"scripts"/"detect_loop.py"
 
@@ -188,4 +212,5 @@ def test_detector_behavior_contract():
 if __name__ == "__main__":
     test_event_normalization_contract()
     test_runtime_facade_contract()
+    test_long_repeat_run()
     test_detector_behavior_contract()

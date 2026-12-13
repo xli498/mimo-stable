@@ -90,6 +90,10 @@ class LoopDetector:
         self.blocks: deque = deque(maxlen=window_size)
         self.tool_calls: deque = deque(maxlen=window_size)
         self.block_timestamps: deque = deque(maxlen=window_size)
+        self.blocks_processed = 0
+        self._run_base: str | None = None
+        self._run_start = 0.0
+        self._run_count = 0
         self.loop_detected = False
         self.loop_reason = ""
         self.loop_details: dict = {}
@@ -181,6 +185,7 @@ class LoopDetector:
         if not text:
             return
 
+        self.blocks_processed += 1
         self.blocks.append(text)
         self.block_timestamps.append(block_time)
 
@@ -219,8 +224,19 @@ class LoopDetector:
                 for b in recent[1:]
             )
 
-            if identical:
-                duration = block_time - self.block_timestamps[-self.repeat_threshold]
+            # Keep one anchor beyond the bounded evidence window. Require
+            # both a matching window and a match to the original anchor so
+            # gradual changes cannot accumulate an arbitrary duration.
+            if not identical:
+                self._run_base = None
+            else:
+                if self._run_base is None or self._similarity(self._run_base, text) < self.similarity_threshold:
+                    self._run_base = base
+                    self._run_start = self.block_timestamps[-self.repeat_threshold]
+                    self._run_count = len(recent)
+                else:
+                    self._run_count += 1
+                duration = block_time - self._run_start
                 # Also check duration threshold (default 3 min)
                 if self.text_mode == "instant" or duration >= self.time_threshold:
                     self.loop_detected = True
@@ -231,7 +247,7 @@ class LoopDetector:
                     self.loop_details = {
                         "type": "consecutive_identical_output",
                         "signal": "instant" if self.text_mode == "instant" else "duration_gated",
-                        "repeats": len(recent),
+                        "repeats": self._run_count,
                         "duration_seconds": duration,
                         "evidence": self._block_evidence(base),
                         "block_sizes": [len(b) for b in recent],
@@ -287,6 +303,10 @@ class LoopDetector:
         self.blocks.clear()
         self.tool_calls.clear()
         self.block_timestamps.clear()
+        self.blocks_processed = 0
+        self._run_base: str | None = None
+        self._run_start = 0.0
+        self._run_count = 0
         self.loop_detected = False
         self.loop_reason = ""
         self.loop_details = {}
@@ -297,7 +317,7 @@ class LoopDetector:
             "loop_detected": self.loop_detected,
             "reason": self.loop_reason,
             "details": self.loop_details,
-            "blocks_processed": len(self.blocks),
+            "blocks_processed": self.blocks_processed,
             "tool_calls_tracked": len(self.tool_calls),
         }
 
